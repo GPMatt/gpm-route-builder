@@ -36,6 +36,18 @@ function getTechListForUI() {
   return getTechList();
 }
 
+// Everything the tech's day needs in one call: saved plan, every open work order, their
+// property list. The page filters and sorts the pool itself, so this runs once, not per tap.
+// Sent as a JSON string: google.script.run is much slower on a big nested object.
+function loadDay(techName, dateStr) {
+  return JSON.stringify({
+    plan: loadDayPlan(techName, dateStr),
+    pool: getOpenWorkOrders(),
+    prefixes: getTechPropertyPrefixes(techName),
+  });
+}
+
+// (Pages opened before loadDay existed still call this.)
 // filters: { myProperties: bool, scheduledOnly: bool, assignedToMe: bool }
 // sort: 'newest' | 'oldest'
 function loadOpenWorkOrderPool(techName, filters, sort) {
@@ -70,8 +82,14 @@ function unflagAsScheduled(woNumber) {
 }
 
 function saveDraftPlan(techName, dateStr, draft) {
-  draft.status = 'building';
-  return saveDayPlan(techName, dateStr, draft);
+  return withLock_(() => {
+    // A draft save that lands after Build Route is late: it must not undo the built route.
+    // "Back" sets the plan to 'building' first, so real edits still go through.
+    const saved = loadDayPlan(techName, dateStr);
+    if (saved && saved.status === 'built') return saved;
+    draft.status = 'building';
+    return saveDayPlan(techName, dateStr, draft);
+  });
 }
 
 function loadPlan(techName, dateStr) {
@@ -80,9 +98,9 @@ function loadPlan(techName, dateStr) {
 
 // ── Phase 2: Build Route ────────────────────────────────────────────────────
 
-function woLookup_() {
+function woLookup_(woNumbers) {
   const map = {};
-  getOpenWorkOrders().forEach(w => { map[w.woNumber] = w; });
+  getOpenWorkOrders(woNumbers).forEach(w => { map[w.woNumber] = w; });
   return map;
 }
 
@@ -100,7 +118,10 @@ function buildRoute(techName, dateStr, urgent, scheduled, buckets) {
     throw new Error('Add at least ' + MIN_WORK_ORDERS + ' work orders before building a route.');
   }
 
-  const lookup = woLookup_();
+  const picked = urgent.concat(scheduled.map(s => s.woNumber), ...buckets);
+  const lookup = woLookup_(picked);
+  const gone = picked.filter(n => !lookup[n]);
+  if (gone.length) throw new Error('No longer open in AppFolio: WO# ' + gone.join(', ') + '. Remove it from My Day and build again.');
   const depotAddress = getConfig_('DepotAddress');
   const route = [];
 
@@ -142,10 +163,7 @@ function buildRoute(techName, dateStr, urgent, scheduled, buckets) {
 // draft is lost, only `route`/completion state (which a rebuild replaces
 // wholesale anyway, same as the very first build).
 function backToBuildMyDay(techName, dateStr) {
-  const plan = loadDayPlan(techName, dateStr);
-  if (!plan) throw new Error('No plan found for ' + techName + ' on ' + dateStr);
-  plan.status = 'building';
-  return saveDayPlan(techName, dateStr, plan);
+  return updateDayPlan_(techName, dateStr, plan => { plan.status = 'building'; });
 }
 
 // ── Phase 3: Review & Go — live edits ───────────────────────────────────────
@@ -171,7 +189,7 @@ function estimateDriveMinutes_(addrA, addrB) {
 // (no job-duration modeling, per design) and flags any Scheduled stop whose
 // running arrival estimate lands after its window end. Warn-only, never blocks.
 function checkRouteFeasibility_(route) {
-  const lookup = woLookup_();
+  const lookup = woLookup_(route.map(s => s.woNumber));
   const depotAddress = getConfig_('DepotAddress');
   const warnings = [];
 
@@ -200,31 +218,28 @@ function checkRouteFeasibility_(route) {
 }
 
 function reorderRoute(techName, dateStr, orderedWoNumbers) {
-  const plan = loadDayPlan(techName, dateStr);
-  if (!plan) throw new Error('No route found for ' + techName + ' on ' + dateStr);
-
-  const byWo = {};
-  plan.route.forEach(s => { byWo[s.woNumber] = s; });
-  plan.route = orderedWoNumbers.map(n => byWo[n]).filter(Boolean);
-
-  const warnings = checkRouteFeasibility_(plan.route);
-  saveDayPlan(techName, dateStr, plan);
-  return { plan, warnings };
+  const plan = updateDayPlan_(techName, dateStr, p => {
+    const byWo = {};
+    p.route.forEach(s => { byWo[s.woNumber] = s; });
+    const ordered = orderedWoNumbers.map(n => byWo[n]).filter(Boolean);
+    // A stop this page didn't know about stays on the route, at the end.
+    p.route = ordered.concat(p.route.filter(s => !ordered.includes(s)));
+  });
+  // After the save, outside the lock: the drive times can take a few seconds.
+  return { plan, warnings: checkRouteFeasibility_(plan.route) };
 }
 
 function markStopComplete(techName, dateStr, woNumber, complete) {
-  const plan = loadDayPlan(techName, dateStr);
-  if (!plan) throw new Error('No route found for ' + techName + ' on ' + dateStr);
-  const stop = plan.route.find(s => s.woNumber === woNumber);
-  if (stop) stop.complete = complete;
-  return saveDayPlan(techName, dateStr, plan);
+  return updateDayPlan_(techName, dateStr, plan => {
+    const stop = plan.route.find(s => s.woNumber === woNumber);
+    if (stop) stop.complete = complete;
+  });
 }
 
 function removeStopFromRoute(techName, dateStr, woNumber) {
-  const plan = loadDayPlan(techName, dateStr);
-  if (!plan) throw new Error('No route found for ' + techName + ' on ' + dateStr);
-  plan.route = plan.route.filter(s => s.woNumber !== woNumber);
-  return saveDayPlan(techName, dateStr, plan);
+  return updateDayPlan_(techName, dateStr, plan => {
+    plan.route = plan.route.filter(s => s.woNumber !== woNumber);
+  });
 }
 
 // Geocoded lat/lng for every stop in today's route, in route order — lets
@@ -234,7 +249,7 @@ function removeStopFromRoute(techName, dateStr, woNumber) {
 function getRouteStopCoords(techName, dateStr) {
   const plan = loadDayPlan(techName, dateStr);
   if (!plan || !plan.route) return [];
-  const lookup = woLookup_();
+  const lookup = woLookup_(plan.route.map(s => s.woNumber));
   return plan.route.map(stop => {
     const wo = lookup[stop.woNumber];
     if (!wo || !wo.address) return null;
@@ -251,7 +266,7 @@ function getDayStats(techName, dateStr) {
   const plan = loadDayPlan(techName, dateStr);
   if (!plan || !plan.route) return null;
 
-  const lookup = woLookup_();
+  const lookup = woLookup_(plan.route.map(s => s.woNumber));
   const depotAddress = getConfig_('DepotAddress');
   const remaining = plan.route.filter(s => !s.complete);
 

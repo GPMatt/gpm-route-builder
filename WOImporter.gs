@@ -106,8 +106,45 @@ function clearStaleDayPlans_() {
   return cleared;
 }
 
+// Rewrites the WorkOrders tab in one go: exactly one row per work order in today's reports.
+// The old version deleted closed rows and then updated the rest by their row numbers from
+// BEFORE the deletes, so updates landed on other work orders' rows (found 2026-12-14: 2,052
+// rows for 338 work orders). A WO's GPM scheduling columns (11-13) are carried over.
+function replaceWorkOrders_(parsedWOs) {
+  const sheet = getSheet_('WorkOrders');
+  const existing = sheet.getDataRange().getValues().slice(1);
+  const today = todayStr_();
+  const kept = {}; // woNumber -> its scheduling columns
+  existing.forEach(row => {
+    const n = parseWoNumber_(row[WO_COL.WO_NUMBER - 1]);
+    if (!n) return;
+    const date = row[WO_COL.GPM_SCHED_DATE - 1];
+    const isToday = !!date && sameDateStr_(date, today);
+    if (!kept[n] || isToday) {
+      kept[n] = isToday ? [today, toHHmm_(row[WO_COL.GPM_SCHED_START - 1]), toHHmm_(row[WO_COL.GPM_SCHED_END - 1])] : ['', '', ''];
+    }
+  });
+
+  const numbers = Object.keys(parsedWOs);
+  const rows = numbers.map(n => parsedWOs[n].concat(kept[n] || ['', '', '']));
+  // Text format before the values, or Sheets turns "9273" into a date and "09:00" into a time.
+  setWoNumberColumnAsText_(sheet, 2, rows.length);
+  sheet.getRange(2, WO_COL.GPM_SCHED_DATE, rows.length, 3).setNumberFormat('@');
+  sheet.getRange(2, 1, rows.length, 13).setValues(rows);
+  // Clear what's left of the old list only after the new one is in place.
+  const extra = existing.length - rows.length;
+  if (extra > 0) sheet.getRange(rows.length + 2, 1, extra, 13).clearContent();
+
+  const updatedCount = numbers.filter(n => kept[n]).length;
+  return {
+    newCount: numbers.length - updatedCount,
+    updatedCount,
+    staleCount: Object.keys(kept).filter(n => !parsedWOs[n]).length,
+  };
+}
+
 function importWOsFromEmail() {
-  clearStaleDayPlans_();
+  withLock_(clearStaleDayPlans_);
 
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const afterStr = Utilities.formatDate(cutoff, Session.getScriptTimeZone(), 'yyyy/MM/dd');
@@ -180,60 +217,12 @@ function importWOsFromEmail() {
     return;
   }
 
-  const sheet = getSheet_('WorkOrders');
-  const existing = sheet.getDataRange().getValues();
-  const woRowMap = {};
-  for (let i = 1; i < existing.length; i++) {
-    const n = parseWoNumber_(existing[i][WO_COL.WO_NUMBER - 1]);
-    if (n) woRowMap[n] = i + 1;
-  }
+  const { newCount, updatedCount, staleCount } = withLock_(() => replaceWorkOrders_(parsedWOs));
 
-  // Wipe stale rows: anything left over from a prior day's batch that today's
-  // fresh report no longer includes (closed/cancelled/dropped by AppFolio).
-  // Delete bottom-up so earlier row indices stay valid. Rows still present in
-  // parsedWOs are upserted in place below, so GPM_SCHED_* (cols 11-13) is only
-  // ever lost when the WO itself is gone from today's report.
-  const staleEntries = Object.entries(woRowMap)
-    .filter(([woNum]) => !parsedWOs[woNum])
-    .sort((a, b) => b[1] - a[1]); // bottom-up so earlier row indices stay valid
-  for (const [woNum, row] of staleEntries) {
-    sheet.deleteRow(row);
-    delete woRowMap[woNum];
-  }
-  if (staleEntries.length) Logger.log('Wiped ' + staleEntries.length + ' stale WO row(s) not in today\'s report.');
-
-  const newRows = [];
-  let updatedCount = 0;
-
-  for (const [woNum, sheetRow] of Object.entries(parsedWOs)) {
-    if (woRowMap[woNum]) {
-      // Columns 1-10 come from AppFolio and are safe to overwrite in place;
-      // columns 11-13 (GPM scheduling fields) are never touched here.
-      // Format-before-write: a bare-integer WO Number (e.g. "9273") written
-      // to a still-General-format cell gets silently reinterpreted by
-      // Sheets as a year (see parseWoNumber_) — forcing text format right
-      // before setValues is what actually prevents that, changing format
-      // after the fact wouldn't undo an already-mangled cell.
-      setWoNumberColumnAsText_(sheet, woRowMap[woNum], 1);
-      sheet.getRange(woRowMap[woNum], 1, 1, sheetRow.length).setValues([sheetRow]);
-      updatedCount++;
-    } else {
-      // Pad to full row width so GPM columns start blank, not undefined.
-      while (sheetRow.length < 13) sheetRow.push('');
-      newRows.push(sheetRow);
-    }
-  }
-
-  if (newRows.length > 0) {
-    const startRow = sheet.getLastRow() + 1;
-    setWoNumberColumnAsText_(sheet, startRow, newRows.length);
-    sheet.getRange(startRow, 1, newRows.length, newRows[0].length).setValues(newRows);
-  }
-
-  Logger.log('WO import done — ' + newRows.length + ' new, ' + updatedCount + ' updated, ' + attachmentsSeen + ' attachments processed.');
+  Logger.log('WO import done — ' + newCount + ' new, ' + updatedCount + ' updated, ' + attachmentsSeen + ' attachments processed.');
   logImportRun_({
     found: subjectsFound, missing: subjectsMissing, headerErrors,
-    newRows: newRows.length, updatedRows: updatedCount, staleRemoved: staleEntries.length,
+    newRows: newCount, updatedRows: updatedCount, staleRemoved: staleCount,
   });
 }
 

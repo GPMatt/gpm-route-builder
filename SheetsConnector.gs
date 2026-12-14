@@ -32,11 +32,34 @@ const TERMINAL_STATUSES = ['Completed', 'Cancelled', 'Closed'];
 
 // ─── Sheet access ───────────────────────────────────────────────────────────
 
+// Opened once per execution: openById and the timezone lookup are slow service calls.
+let ss_ = null;
+let tz_ = null;
+function spreadsheet_() { return ss_ || (ss_ = SpreadsheetApp.openById(SPREADSHEET_ID)); }
+function timeZone_() { return tz_ || (tz_ = Session.getScriptTimeZone()); }
+
 function getSheet_(name) {
-  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  const sheet = ss.getSheetByName(name);
+  const sheet = spreadsheet_().getSheetByName(name);
   if (!sheet) throw new Error('Sheet not found: ' + name + ' — run setupSheets() first.');
   return sheet;
+}
+
+// Every read-change-write on the Sheet runs through here. Without it two quick taps
+// (or two techs at once) both read the old plan and the second save erases the first.
+let lockHeld_ = false;
+function withLock_(fn) {
+  if (lockHeld_) return fn();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) throw new Error('The route sheet is busy. Please try that again.');
+  lockHeld_ = true;
+  try {
+    const out = fn();
+    SpreadsheetApp.flush(); // written before the next person's turn
+    return out;
+  } finally {
+    lockHeld_ = false;
+    lock.releaseLock();
+  }
 }
 
 // Root-cause fix for the bare-integer-WO-Number-becomes-a-Date bug (see
@@ -87,7 +110,7 @@ function isDateTodayOrFuture_(date) {
 }
 
 function todayStr_() {
-  return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  return Utilities.formatDate(new Date(), timeZone_(), 'yyyy-MM-dd');
 }
 
 // A "yyyy-MM-dd" string written to a cell comes back as a real Date object
@@ -95,7 +118,7 @@ function todayStr_() {
 // original string silently never matches on any read after the first write.
 function sameDateStr_(cellValue, dateStr) {
   const cellStr = (cellValue instanceof Date)
-    ? Utilities.formatDate(cellValue, Session.getScriptTimeZone(), 'yyyy-MM-dd')
+    ? Utilities.formatDate(cellValue, timeZone_(), 'yyyy-MM-dd')
     : String(cellValue);
   return cellStr === dateStr;
 }
@@ -107,6 +130,11 @@ function sameDateStr_(cellValue, dateStr) {
 // before anything from a raw sheet cell crosses that boundary.
 function toPlain_(v) {
   return (v instanceof Date) ? v.toISOString() : v;
+}
+
+// "09:00" in a General cell comes back as a Date in 1899; give the page "09:00" again.
+function toHHmm_(v) {
+  return (v instanceof Date) ? Utilities.formatDate(v, timeZone_(), 'HH:mm') : String(v || '');
 }
 
 // A bare-integer WO Number with no letter/dash suffix (e.g. "9273") reads
@@ -124,14 +152,15 @@ function parseWoNumber_(raw) {
   return String(raw).trim();
 }
 
-function rowToWO_(row) {
+// today = todayStr_(), passed in: looking it up per row cost thousands of service calls per load.
+function rowToWO_(row, today) {
   const apptDate = parseAppFolioSchedText_(row[WO_COL.APPFOLIO_SCHED_TEXT - 1]);
   // Stale AppFolio appointment dates (before today) are disregarded entirely —
   // they're old records AppFolio never got marked complete for, not today's signal.
   const apptIsLive = isDateTodayOrFuture_(apptDate);
 
   const gpmSchedDate = row[WO_COL.GPM_SCHED_DATE - 1];
-  const gpmWindowIsToday = sameDateStr_(gpmSchedDate, todayStr_());
+  const gpmWindowIsToday = !!gpmSchedDate && sameDateStr_(gpmSchedDate, today);
 
   return {
     woNumber:         parseWoNumber_(row[WO_COL.WO_NUMBER - 1]),
@@ -144,21 +173,29 @@ function rowToWO_(row) {
     status:           toPlain_(row[WO_COL.STATUS - 1]),
     createdAt:        toPlain_(row[WO_COL.CREATED_AT - 1]),
     appFolioApptText: apptIsLive ? toPlain_(row[WO_COL.APPFOLIO_SCHED_TEXT - 1]) : '',
-    appFolioApptTime: apptIsLive && apptDate ? Utilities.formatDate(apptDate, Session.getScriptTimeZone(), 'HH:mm') : '',
+    appFolioApptTime: apptIsLive && apptDate ? Utilities.formatDate(apptDate, timeZone_(), 'HH:mm') : '',
     isScheduledToday: gpmWindowIsToday,
-    scheduledStart:   gpmWindowIsToday ? toPlain_(row[WO_COL.GPM_SCHED_START - 1]) : '',
-    scheduledEnd:     gpmWindowIsToday ? toPlain_(row[WO_COL.GPM_SCHED_END - 1]) : '',
+    scheduledStart:   gpmWindowIsToday ? toHHmm_(row[WO_COL.GPM_SCHED_START - 1]) : '',
+    scheduledEnd:     gpmWindowIsToday ? toHHmm_(row[WO_COL.GPM_SCHED_END - 1]) : '',
   };
 }
 
 // Returns every open (non-terminal) work order — the full pool, not filtered
 // to one tech. Client applies My Properties / Scheduled / Assigned to Me on top.
-function getOpenWorkOrders() {
-  const sheet = getSheet_('WorkOrders');
-  const rows = sheet.getDataRange().getValues();
-  return rows.slice(1)
-    .filter(row => row[WO_COL.WO_NUMBER - 1] && !TERMINAL_STATUSES.includes(row[WO_COL.STATUS - 1]))
-    .map(rowToWO_);
+// woNumbers (optional array): only those work orders, for the calls that need a handful.
+function getOpenWorkOrders(woNumbers) {
+  const rows = getSheet_('WorkOrders').getDataRange().getValues();
+  const today = todayStr_();
+  const wanted = woNumbers ? new Set(woNumbers.map(String)) : null;
+  const byNumber = new Map(); // one entry per work order, even if the tab holds duplicates
+  rows.slice(1)
+    .filter(row => row[WO_COL.WO_NUMBER - 1] && !TERMINAL_STATUSES.includes(row[WO_COL.STATUS - 1]) &&
+      (!wanted || wanted.has(parseWoNumber_(row[WO_COL.WO_NUMBER - 1]))))
+    .map(row => rowToWO_(row, today))
+    .forEach(wo => {
+      if (!byNumber.has(wo.woNumber) || wo.isScheduledToday) byNumber.set(wo.woNumber, wo);
+    });
+  return Array.from(byNumber.values());
 }
 
 function getTechList() {
@@ -183,17 +220,18 @@ function getTechPropertyPrefixes(techName) {
 // ─── Scheduled-flag write (Open WO pool only) ──────────────────────────────
 
 function flagWorkOrderScheduled(woNumber, windowStart, windowEnd) {
-  const sheet = getSheet_('WorkOrders');
-  const rows = sheet.getDataRange().getValues();
-  for (let i = 1; i < rows.length; i++) {
-    if (parseWoNumber_(rows[i][WO_COL.WO_NUMBER - 1]) === String(woNumber)) {
-      sheet.getRange(i + 1, WO_COL.GPM_SCHED_DATE).setValue(todayStr_());
-      sheet.getRange(i + 1, WO_COL.GPM_SCHED_START).setValue(windowStart);
-      sheet.getRange(i + 1, WO_COL.GPM_SCHED_END).setValue(windowEnd);
-      return { success: true };
-    }
-  }
-  throw new Error('WO not found: ' + woNumber);
+  return withLock_(() => {
+    const sheet = getSheet_('WorkOrders');
+    const last = sheet.getLastRow();
+    const numbers = last > 1 ? sheet.getRange(2, WO_COL.WO_NUMBER, last - 1, 1).getValues() : [];
+    const i = numbers.findIndex(r => parseWoNumber_(r[0]) === String(woNumber));
+    if (i < 0) throw new Error('WO not found: ' + woNumber);
+    // Text format first, or Sheets turns "09:00" into a time value. No window = not scheduled today.
+    sheet.getRange(i + 2, WO_COL.GPM_SCHED_DATE, 1, 3)
+      .setNumberFormat('@')
+      .setValues([[windowStart ? todayStr_() : '', windowStart, windowEnd]]);
+    return { success: true };
+  });
 }
 
 function unflagWorkOrderScheduled(woNumber) {
@@ -215,45 +253,55 @@ function loadDayPlan(techName, dateStr) {
 }
 
 function saveDayPlan(techName, dateStr, planObject) {
-  const sheet = getSheet_('DayPlan');
-  const rows = sheet.getDataRange().getValues();
-  const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
-  const json = JSON.stringify(planObject);
+  return withLock_(() => {
+    const sheet = getSheet_('DayPlan');
+    const rows = sheet.getDataRange().getValues();
+    const now = Utilities.formatDate(new Date(), timeZone_(), 'yyyy-MM-dd HH:mm:ss');
+    const json = JSON.stringify(planObject);
 
-  for (let i = 1; i < rows.length; i++) {
-    if (sameDateStr_(rows[i][DAYPLAN_COL.DATE - 1], dateStr) && rows[i][DAYPLAN_COL.TECH - 1] === techName) {
-      sheet.getRange(i + 1, DAYPLAN_COL.PLAN_JSON).setValue(json);
-      sheet.getRange(i + 1, DAYPLAN_COL.UPDATED_AT).setValue(now);
-      refreshManagerView();
-      return planObject;
+    let i = rows.findIndex((r, n) => n > 0 && sameDateStr_(r[DAYPLAN_COL.DATE - 1], dateStr) && r[DAYPLAN_COL.TECH - 1] === techName);
+    if (i > 0) {
+      sheet.getRange(i + 1, DAYPLAN_COL.PLAN_JSON, 1, 2).setValues([[json, now]]);
+      rows[i][DAYPLAN_COL.PLAN_JSON - 1] = json;
+    } else {
+      sheet.appendRow([dateStr, techName, json, now]);
+      rows.push([dateStr, techName, json, now]);
     }
-  }
-  sheet.appendRow([dateStr, techName, json, now]);
-  refreshManagerView();
-  return planObject;
+    // The plan is saved by now: a problem drawing the manager tab must not look like a failed save.
+    try { refreshManagerView(rows); } catch (e) { console.error('ManagerView not refreshed: ' + e.message); }
+    return planObject;
+  });
+}
+
+// Load, change and save one plan as a single step. change(plan) edits it in place.
+function updateDayPlan_(techName, dateStr, change) {
+  return withLock_(() => {
+    const plan = loadDayPlan(techName, dateStr);
+    if (!plan) throw new Error('No route found for ' + techName + ' on ' + dateStr);
+    change(plan);
+    return saveDayPlan(techName, dateStr, plan);
+  });
 }
 
 // ─── Manager view ───────────────────────────────────────────────────────────
 
-function refreshManagerView() {
-  const dayPlanSheet = getSheet_('DayPlan');
+// planRows: the DayPlan rows (with header) when the caller already has them.
+function refreshManagerView(planRows) {
   const viewSheet = getSheet_('ManagerView');
   const today = todayStr_();
+  const out = [['Tech', 'Stops', 'Completed', 'Status']];
 
-  const rows = dayPlanSheet.getDataRange().getValues().slice(1)
-    .filter(r => sameDateStr_(r[DAYPLAN_COL.DATE - 1], today) && r[DAYPLAN_COL.PLAN_JSON - 1]);
-
-  viewSheet.clearContents();
-  viewSheet.getRange(1, 1, 1, 4).setValues([['Tech', 'Stops', 'Completed', 'Status']]).setFontWeight('bold');
-
-  rows.forEach((row, i) => {
-    const tech = row[DAYPLAN_COL.TECH - 1];
+  (planRows || getSheet_('DayPlan').getDataRange().getValues()).slice(1).forEach(row => {
+    if (!row[DAYPLAN_COL.PLAN_JSON - 1] || !sameDateStr_(row[DAYPLAN_COL.DATE - 1], today)) return;
     let plan;
     try { plan = JSON.parse(row[DAYPLAN_COL.PLAN_JSON - 1]); } catch (e) { return; }
     const route = plan.route || [];
-    const completed = route.filter(s => s.complete).length;
-    viewSheet.getRange(i + 2, 1, 1, 4).setValues([[tech, route.length, completed, plan.status || 'building']]);
+    out.push([row[DAYPLAN_COL.TECH - 1], route.length, route.filter(s => s.complete).length, plan.status || 'building']);
   });
+
+  viewSheet.clearContents();
+  viewSheet.getRange(1, 1, out.length, 4).setValues(out);
+  viewSheet.getRange(1, 1, 1, 4).setFontWeight('bold');
 }
 
 // ─── One-time setup ─────────────────────────────────────────────────────────

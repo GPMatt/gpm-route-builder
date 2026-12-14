@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GPM Route Builder</title>
-  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+  <link rel="preconnect" href="https://maps.googleapis.com">
+  <script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
   <?!= include('Stylesheet'); ?>
 </head>
 <body>
@@ -102,6 +103,8 @@
   </div>
 </div>
 
+<div class="new-day-bar" id="new-day-bar" hidden>It's a new day. <a href="#" target="_top">Open today's page</a></div>
+
 <div class="toast" id="toast"></div>
 
 <div class="wo-modal-overlay" id="wo-modal-overlay" hidden>
@@ -118,7 +121,11 @@
   let MAPS_API_KEY = '';
   let filters = { myProperties: false, scheduledOnly: false, assignedToMe: false };
   let sortMode = 'newest';
-  let poolCache = {}; // woNumber -> wo object, refreshed on every pool load
+  let poolCache = {}; // woNumber -> wo object, EVERY open work order (filters only change what's listed)
+  let pool = [];      // the same objects, as a list
+  let prefixes = [];  // this tech's property address prefixes (My Properties)
+  let poolLoadedAt = 0;
+  let PLAN = null;    // the built route on screen
   // Build My Day's zone DOM (urgent/scheduled/bucket dropzones) is only ever
   // populated once per page load — showScreen() just toggles [hidden], it
   // never tears the screen down — so restoreDraft() must never run a second
@@ -128,16 +135,78 @@
   let dayScreenInitialized = false;
 
   // ── Boot ───────────────────────────────────────────────────────────────
+  const BOOT = <?!= bootJson ?>; // put in the page by doGet (null if the Sheet couldn't be read)
+
   window.onload = function () {
-    google.script.run.withSuccessHandler(populateTechs).withFailureHandler(showError).getTechListForUI();
-    google.script.run.withSuccessHandler(d => { TODAY = d; }).withFailureHandler(showError).todayDateStr();
-    google.script.run.withSuccessHandler(k => { MAPS_API_KEY = k || ''; }).withFailureHandler(() => {}).getMapsApiKey();
+    if (BOOT) applyBoot(BOOT);
+    else server('getBootData').then(applyBoot, showError);
 
     document.getElementById('wo-modal-close').addEventListener('click', closeWoModal);
     document.getElementById('wo-modal-overlay').addEventListener('click', (e) => {
       if (e.target.id === 'wo-modal-overlay') closeWoModal();
     });
+    document.addEventListener('visibilitychange', onReturnToPage);
   };
+
+  function applyBoot(boot) {
+    TODAY = boot.today;
+    MAPS_API_KEY = boot.mapsApiKey;
+    APP_URL = boot.url;
+    populateTechs(boot.techs);
+  }
+
+  // ── Server calls ───────────────────────────────────────────────────────
+  let APP_URL = '';
+  function server(fn, ...args) {
+    return new Promise((resolve, reject) => {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+    });
+  }
+
+  // Saves go out one at a time, in the order they were tapped. Sent side by side, an
+  // older one can finish last and overwrite a newer one.
+  let saveChain = Promise.resolve();
+  let savesWaiting = 0;
+  function save(fn, ...args) {
+    savesWaiting++;
+    const p = saveChain.then(() => server(fn, ...args)).finally(() => { savesWaiting--; });
+    saveChain = p.catch(() => {});
+    return p;
+  }
+
+  // iPads keep this page open for days: a new day needs a fresh page, and after 15
+  // minutes away the work order list is re-read.
+  function onReturnToPage() {
+    if (document.hidden || !TECH) return;
+    const nowDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Detroit' }).format(new Date());
+    if (nowDay !== TODAY) {
+      const bar = document.getElementById('new-day-bar');
+      if (APP_URL) bar.querySelector('a').href = APP_URL;
+      bar.hidden = false;
+    } else if (Date.now() - poolLoadedAt > 15 * 60000) {
+      server('loadDay', TECH, TODAY).then(json => {
+        setPool(JSON.parse(json));
+        if (!document.getElementById('screen-day').hidden) renderPool();
+      }, () => {}); // keep the list already on screen
+    }
+  }
+
+  function setPool(day) {
+    pool = day.pool;
+    prefixes = day.prefixes;
+    // A window typed but not saved yet lives on the old object: carry it over.
+    pool.forEach(w => {
+      const old = poolCache[w.woNumber];
+      if (old && old.scheduledConfirmed) { w.scheduledConfirmed = true; w.scheduledStart = old.scheduledStart; w.scheduledEnd = old.scheduledEnd; }
+    });
+    const next = {};
+    pool.forEach(w => { next[w.woNumber] = w; });
+    // A stop already placed in My Day keeps its details even if it just closed.
+    collectUsedWoNumbers().forEach(n => { if (!next[n] && poolCache[n]) next[n] = poolCache[n]; });
+    if (PLAN) (PLAN.route || []).forEach(s => { if (!next[s.woNumber] && poolCache[s.woNumber]) next[s.woNumber] = poolCache[s.woNumber]; });
+    poolCache = next;
+    poolLoadedAt = Date.now();
+  }
 
   function populateTechs(techs) {
     techs = techs || [];
@@ -162,18 +231,7 @@
     document.getElementById('review-header-sub').textContent = '· ' + TECH;
     document.getElementById('screen-day').hidden = false;
 
-    google.script.run.withSuccessHandler(plan => {
-      if (plan && plan.status === 'built') {
-        renderReview(plan);
-        showScreen('review');
-      } else {
-        renderPool();
-        initZones();
-        if (plan) restoreDraft(plan);
-        updateBuildButton();
-        dayScreenInitialized = true;
-      }
-    }).withFailureHandler(showError).loadPlan(TECH, TODAY);
+    loadDay();
 
     document.querySelectorAll('.filter-chip').forEach(chip => {
       chip.addEventListener('click', () => {
@@ -191,6 +249,32 @@
     document.getElementById('btn-back-to-day').addEventListener('click', backToDayScreen);
   }
 
+  // The saved plan and the work orders arrive together: drawing the plan before its work
+  // orders were loaded is what used to lose the draft on a refresh and show a route with
+  // no addresses.
+  function loadDay() {
+    const list = document.getElementById('pool-list');
+    list.innerHTML = '<div class="pool-note">Loading work orders…</div>';
+    server('loadDay', TECH, TODAY).then(json => {
+      const day = JSON.parse(json), plan = day.plan;
+      setPool(day);
+      if (plan && plan.status === 'built') {
+        renderReview(plan);
+        showScreen('review');
+      } else {
+        initZones();
+        if (plan) restoreDraft(plan);
+        renderPool();
+        updateBuildButton();
+        dayScreenInitialized = true;
+      }
+    }).catch(err => {
+      showError(err);
+      list.innerHTML = '<div class="pool-note">Could not load the work orders.<br><button type="button" class="btn-confirm-sched">Try again</button></div>';
+      list.querySelector('button').addEventListener('click', loadDay);
+    });
+  }
+
   // Backs out of an already-built route to Build My Day so the tech can
   // change their selections and build again. Build My Day's zone DOM is
   // never torn down by showScreen() (it only toggles [hidden]) — so if this
@@ -200,17 +284,17 @@
   // went straight to Review (loadPlan came back already 'built'), which
   // never ran initZones()/restoreDraft() at all.
   function backToDayScreen() {
-    google.script.run.withSuccessHandler(plan => {
+    save('backToBuildMyDay', TECH, TODAY).then(plan => {
       showScreen('day');
-      renderPool();
       if (!dayScreenInitialized) {
         initZones();
         restoreDraft(plan);
         dayScreenInitialized = true;
       }
+      renderPool();
       document.getElementById('btn-build-route').textContent = 'Build Route';
       updateBuildButton();
-    }).withFailureHandler(showError).backToBuildMyDay(TECH, TODAY);
+    }).catch(showError);
   }
 
   function showScreen(name) {
@@ -219,42 +303,70 @@
   }
 
   // ── Pool ───────────────────────────────────────────────────────────────
+  // Filters and sorts the list already on the device: no server call.
+  function visiblePool() {
+    const created = w => new Date(w.createdAt).getTime() || 0;
+    return pool
+      .filter(w => !filters.myProperties || prefixes.some(p => w.address && String(w.address).indexOf(p) === 0))
+      .filter(w => !filters.scheduledOnly || w.appFolioApptText || w.isScheduledToday)
+      .filter(w => !filters.assignedToMe || (w.assignedUser && w.assignedUser.split(',').some(n => n.trim() === TECH)))
+      .sort((a, b) => sortMode === 'oldest' ? created(a) - created(b) : created(b) - created(a));
+  }
+
+  const POOL_PAGE = 60; // cards drawn at a time; more are added as the list is scrolled
+  let poolRest = [];
+
+  // Redrawn just after the current tap or drop finishes (the drag library is still using the
+  // dropped card until then); several requests in a row draw once.
+  let poolTimer = null;
   function renderPool() {
-    google.script.run.withSuccessHandler(wos => {
-      if (!wos) { console.error('loadOpenWorkOrderPool returned', wos); showToast('Pool came back empty — check console'); }
-      wos = wos || [];
-      poolCache = {};
-      wos.forEach(w => { poolCache[w.woNumber] = w; });
+    clearTimeout(poolTimer);
+    poolTimer = setTimeout(drawPool, 0);
+  }
 
-      const usedNumbers = collectUsedWoNumbers();
-      const list = document.getElementById('pool-list');
-      list.innerHTML = '';
-      document.getElementById('pool-count-label').textContent = 'Open Work Orders · ' + wos.length;
+  function drawPool() {
+    const wos = visiblePool();
+    const usedNumbers = collectUsedWoNumbers();
+    const list = document.getElementById('pool-list');
+    const scroll = list.scrollTop;
+    const drawn = Math.max(POOL_PAGE, list.querySelectorAll('[data-wo]').length);
+    list.innerHTML = '';
+    document.getElementById('pool-count-label').textContent = 'Open Work Orders · ' + wos.length;
 
-      wos.forEach(wo => {
-        if (usedNumbers.has(wo.woNumber)) return; // already placed in My Day
-        const el = document.createElement('div');
-        el.className = 'chip';
-        el.dataset.wo = wo.woNumber;
-        renderChip(el, wo, 'pool');
-        list.appendChild(el);
+    poolRest = wos.filter(wo => !usedNumbers.has(wo.woNumber)); // the rest are already placed in My Day
+    drawMorePool(drawn);
+    list.scrollTop = scroll;
+
+    if (!list.sortableInstance) {
+      // handle: '.grip' — without this, any touch-drag on a card (including
+      // a plain vertical scroll attempt) is captured as a pick-up-the-card
+      // gesture, so the pool list can never be scrolled by finger on iPad.
+      // Restricting pickup to the small grip icon frees the rest of the
+      // card for native scrolling; the whole card still moves once a drag
+      // starts, only the *start* trigger is narrowed.
+      list.sortableInstance = new Sortable(list, {
+        group: { name: 'myday', pull: 'clone', put: false },
+        sort: false,
+        animation: 150,
+        handle: '.grip-handle',
       });
+      // capture: whichever element actually scrolls (the list or the panel around it)
+      document.getElementById('screen-day').addEventListener('scroll', (e) => {
+        const el = e.target;
+        if (poolRest.length && el.contains && el.contains(list) && el.scrollHeight - el.scrollTop - el.clientHeight < 800) drawMorePool(POOL_PAGE);
+      }, { capture: true, passive: true });
+    }
+  }
 
-      if (!list.sortableInstance) {
-        // handle: '.grip' — without this, any touch-drag on a card (including
-        // a plain vertical scroll attempt) is captured as a pick-up-the-card
-        // gesture, so the pool list can never be scrolled by finger on iPad.
-        // Restricting pickup to the small grip icon frees the rest of the
-        // card for native scrolling; the whole card still moves once a drag
-        // starts, only the *start* trigger is narrowed.
-        list.sortableInstance = new Sortable(list, {
-          group: { name: 'myday', pull: 'clone', put: false },
-          sort: false,
-          animation: 150,
-          handle: '.grip-handle',
-        });
-      }
-    }).withFailureHandler(showError).loadOpenWorkOrderPool(TECH, filters, sortMode);
+  function drawMorePool(count) {
+    const frag = document.createDocumentFragment();
+    poolRest.splice(0, count).forEach(wo => {
+      const el = document.createElement('div');
+      el.dataset.wo = wo.woNumber;
+      renderChip(el, wo, 'pool');
+      frag.appendChild(el);
+    });
+    document.getElementById('pool-list').appendChild(frag);
   }
 
   function collectUsedWoNumbers() {
@@ -281,32 +393,37 @@
           '<svg class="schedule-toggle" data-action="toggle-schedule" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 3"></path></svg>' +
           '<div class="grip-handle"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg></div>' +
         '</div>' +
-        '<div class="schedule-editor" hidden>' +
-          '<span class="lbl">Window:</span>' +
-          timeSelectHtml('sched-start', '') +
-          '<span>&ndash;</span>' +
-          timeSelectHtml('sched-end', '') +
-          '<button type="button" class="btn-confirm-sched" data-action="save-schedule" style="margin-left:auto;">Flag Scheduled</button>' +
-        '</div>';
-      wireTimeAutofill(el.querySelector('.schedule-editor'));
+        '<div class="schedule-editor" hidden></div>';
       el.querySelector('[data-action="open-details"]').addEventListener('click', (e) => {
         e.stopPropagation();
         openWoModal(wo);
       });
       el.querySelector('[data-action="toggle-schedule"]').addEventListener('click', (e) => {
         e.stopPropagation();
-        el.querySelector('.schedule-editor').hidden = !el.querySelector('.schedule-editor').hidden;
+        const editor = el.querySelector('.schedule-editor');
+        if (!editor.firstChild) buildScheduleEditor(editor); // only for the card that needs it
+        editor.hidden = !editor.hidden;
       });
-      el.querySelector('[data-action="save-schedule"]').addEventListener('click', (e) => {
+      const buildScheduleEditor = (editor) => {
+        editor.innerHTML =
+          '<span class="lbl">Window:</span>' +
+          timeSelectHtml('sched-start', '') +
+          '<span>&ndash;</span>' +
+          timeSelectHtml('sched-end', '') +
+          '<button type="button" class="btn-confirm-sched" data-action="save-schedule" style="margin-left:auto;">Flag Scheduled</button>';
+        wireTimeAutofill(editor);
+        editor.querySelector('[data-action="save-schedule"]').addEventListener('click', saveSchedule);
+      };
+      const saveSchedule = (e) => {
         e.stopPropagation();
         const start = el.querySelector('.sched-start').value;
         const end = el.querySelector('.sched-end').value;
         if (!start || !end) { showToast('Set both start and end time'); return; }
-        google.script.run.withSuccessHandler(() => {
+        save('flagAsScheduled', wo.woNumber, start, end).then(() => {
           wo.isScheduledToday = true; wo.scheduledStart = start; wo.scheduledEnd = end;
           showToast('Flagged as Scheduled — drag it into the Scheduled zone');
-        }).withFailureHandler(showError).flagAsScheduled(wo.woNumber, start, end);
-      });
+        }).catch(showError);
+      };
     } else if (zone === 'urgent') {
       el.className = 'rank-card';
       el.innerHTML =
@@ -345,7 +462,8 @@
       el.querySelector('[data-action="remove"]').addEventListener('click', (e) => {
         e.stopPropagation();
         el.remove();
-        google.script.run.withFailureHandler(showError).unflagAsScheduled(wo.woNumber);
+        wo.isScheduledToday = false; wo.scheduledStart = ''; wo.scheduledEnd = ''; wo.scheduledConfirmed = false;
+        save('unflagAsScheduled', wo.woNumber).catch(showError);
         afterScheduleSetChange();
       });
       el.querySelector('[data-action="confirm"]').addEventListener('click', (e) => {
@@ -355,14 +473,15 @@
         const end = el.querySelector('.sched-end').value;
         if (!start || !end) { showToast('Set both start and end time'); return; }
         wo.scheduledStart = start; wo.scheduledEnd = end; wo.scheduledConfirmed = true;
-        google.script.run.withSuccessHandler(() => {
-          el.dataset.confirmed = 'true';
-          btn.textContent = 'Confirmed ✓';
-          btn.classList.add('confirmed');
-          regenerateBucketZones();
-          updateBuildButton();
-          saveDraft();
-        }).withFailureHandler(showError).flagAsScheduled(wo.woNumber, start, end);
+        // Shown right away; taken back if the save fails.
+        el.dataset.confirmed = 'true';
+        btn.textContent = 'Confirmed ✓';
+        btn.classList.add('confirmed');
+        regenerateBucketZones();
+        updateBuildButton();
+        saveDraft();
+        save('flagAsScheduled', wo.woNumber, start, end).then(() => { wo.isScheduledToday = true; },
+          err => { unconfirm(); showError(err); });
       });
       const unconfirm = () => {
         if (el.dataset.confirmed !== 'true') return;
@@ -568,8 +687,17 @@
     }
   }
 
+  // One save per burst of changes (a single drag fires several), always the latest state.
+  let draftTimer = null;
   function saveDraft() {
-    google.script.run.withFailureHandler(() => {}).saveDraftPlan(TECH, TODAY, collectDraft());
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(flushDraft, 600);
+  }
+  function flushDraft() {
+    if (!draftTimer) return;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    save('saveDraftPlan', TECH, TODAY, collectDraft()).catch(() => showToast('Your last change did not save. Check your signal.'));
   }
 
   function collectDraft() {
@@ -614,27 +742,41 @@
       });
     });
     updateEmptyStates();
-    renderPool();
   }
 
   function onBuildRoute() {
     const draft = collectDraft();
+    clearTimeout(draftTimer); draftTimer = null; // buildRoute saves these same selections
     document.getElementById('btn-build-route').disabled = true;
     document.getElementById('btn-build-route').textContent = 'Building…';
-    google.script.run.withSuccessHandler(plan => {
+    save('buildRoute', TECH, TODAY, draft.urgent, draft.scheduled, draft.buckets).then(plan => {
       showScreen('review');
       renderReview(plan);
-    }).withFailureHandler(err => {
+    }).catch(err => {
       showError(err);
       document.getElementById('btn-build-route').disabled = false;
       document.getElementById('btn-build-route').textContent = 'Build Route';
-    }).buildRoute(TECH, TODAY, draft.urgent, draft.scheduled, draft.buckets);
+    });
   }
 
   // ── Review & Go ──────────────────────────────────────────────────────
   let routeList; // Sortable instance
 
+  // Shows a change to the route at once and saves it behind the scenes. If the save fails
+  // the route is re-read, so the screen never claims something that isn't saved.
+  function changeRoute(newRoute, fn, ...args) {
+    const saved = save(fn, TECH, TODAY, ...args); // first, so the redraw knows a save is running
+    renderReview(Object.assign({}, PLAN, { route: newRoute }));
+    saved.then(() => {
+      if (!savesWaiting) refreshDayStats();
+    }, err => {
+      showError(err);
+      server('loadPlan', TECH, TODAY).then(plan => { if (plan && plan.route && !savesWaiting) renderReview(plan); }, () => {});
+    });
+  }
+
   function renderReview(plan) {
+    PLAN = plan;
     const list = document.getElementById('route-list');
     list.innerHTML = '';
 
@@ -669,15 +811,18 @@
         filter: '.add-wo-btn, .divider-row',
         onEnd: () => {
           const order = Array.from(list.querySelectorAll('.stop-swipe-wrap')).map(el => el.dataset.wo);
-          google.script.run.withSuccessHandler(res => {
+          PLAN.route.sort((a, b) => order.indexOf(a.woNumber) - order.indexOf(b.woNumber));
+          renderRouteMap(PLAN);
+          save('reorderRoute', TECH, TODAY, order).then(res => {
             if (res.warnings && res.warnings.length) showToast(res.warnings[0]);
-          }).withFailureHandler(showError).reorderRoute(TECH, TODAY, order);
+            if (!savesWaiting) refreshDayStats();
+          }, showError);
         },
       });
     }
 
     renderRouteMap(plan);
-    refreshDayStats();
+    if (!savesWaiting) refreshDayStats();
   }
 
   const MAP_W = 420, MAP_H = 320;
@@ -691,10 +836,15 @@
   function renderRouteMap(plan) {
     const img = document.getElementById('route-map');
     if (!MAPS_API_KEY || !plan.route || !plan.route.length) { img.hidden = true; return; }
-    google.script.run.withSuccessHandler(coords => {
-      drawRouteMap(plan, coords || []);
-    }).withFailureHandler(() => { img.hidden = true; }).getRouteStopCoords(TECH, TODAY);
+    const missing = plan.route.filter(s => !(s.woNumber in coordsByNumber));
+    if (!missing.length) { drawRouteMap(plan, Object.values(coordsByNumber).filter(Boolean)); return; }
+    server('getRouteStopCoords', TECH, TODAY).then(coords => {
+      plan.route.forEach(s => { coordsByNumber[s.woNumber] = null; }); // null = looked up, not on the map
+      (coords || []).forEach(c => { coordsByNumber[c.woNumber] = c; });
+      if (PLAN) drawRouteMap(PLAN, Object.values(coordsByNumber).filter(Boolean));
+    }, () => { img.hidden = true; });
   }
+  const coordsByNumber = {}; // addresses don't move: each stop is located once per page load
 
   function drawRouteMap(plan, coordList) {
     const img = document.getElementById('route-map');
@@ -767,7 +917,7 @@
     trashBg.className = 'stop-trash-bg';
     trashBg.innerHTML = '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0-1 14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2L4 6h16z"></path></svg>';
     trashBg.addEventListener('click', () => {
-      google.script.run.withSuccessHandler(plan => renderReview(plan)).withFailureHandler(showError).removeStopFromRoute(TECH, TODAY, stop.woNumber);
+      changeRoute(PLAN.route.filter(s => s.woNumber !== stop.woNumber), 'removeStopFromRoute', stop.woNumber);
     });
     wrap.appendChild(trashBg);
 
@@ -778,7 +928,8 @@
     check.className = 'stop-check' + (stop.complete ? ' done' : '');
     check.innerHTML = stop.complete ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"></path></svg>' : '';
     check.addEventListener('click', () => {
-      google.script.run.withSuccessHandler(plan => renderReview(plan)).withFailureHandler(showError).markStopComplete(TECH, TODAY, stop.woNumber, !stop.complete);
+      changeRoute(PLAN.route.map(s => s.woNumber === stop.woNumber ? Object.assign({}, s, { complete: !stop.complete }) : s),
+        'markStopComplete', stop.woNumber, !stop.complete);
     });
     card.appendChild(check);
 
@@ -857,6 +1008,7 @@
       dragging = true;
       startX = (e.touches ? e.touches[0].clientX : e.clientX);
       card.style.transition = 'none';
+      if (!e.touches) { window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp); }
     };
     const onMove = (e) => {
       if (!dragging) return;
@@ -867,26 +1019,26 @@
     const onUp = () => {
       if (!dragging) return;
       dragging = false;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
       card.style.transition = 'transform .18s ease';
       card.style.transform = 'translateX(' + (currentX > REVEAL / 2 ? REVEAL : 0) + 'px)';
     };
 
     card.addEventListener('mousedown', onDown);
     card.addEventListener('touchstart', onDown, { passive: true });
-    window.addEventListener('mousemove', onMove);
     card.addEventListener('touchmove', onMove, { passive: true });
-    window.addEventListener('mouseup', onUp);
     card.addEventListener('touchend', onUp);
   }
 
   function refreshDayStats() {
-    google.script.run.withSuccessHandler(stats => {
+    server('getDayStats', TECH, TODAY).then(stats => {
       if (!stats) return;
       document.getElementById('rail-drive-time').textContent = stats.driveMinutesRemaining + ' min';
       document.getElementById('rail-next-sched').textContent = stats.nextScheduled
         ? (fmtTime(stats.nextScheduled.windowStart) + ' – ' + fmtTime(stats.nextScheduled.windowEnd))
         : 'None left today';
-    }).withFailureHandler(() => {}).getDayStats(TECH, TODAY);
+    }, () => {});
   }
 
   // ── Time selects (6 AM–6 PM, 15-min steps) ──────────────────────────────
@@ -894,8 +1046,10 @@
   // browser's own picker widget, so the allowed values are enumerated here
   // instead — that's the only way to actually guarantee 15-minute increments
   // clamped to the work day.
+  let timeOptions = null;
   function buildTimeOptions() {
-    const opts = [];
+    if (timeOptions) return timeOptions;
+    const opts = timeOptions = [];
     for (let mins = 6 * 60; mins <= 18 * 60; mins += 15) {
       const hh = String(Math.floor(mins / 60)).padStart(2, '0');
       const mm = String(mins % 60).padStart(2, '0');
